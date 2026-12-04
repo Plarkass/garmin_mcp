@@ -19,6 +19,7 @@ from mcp.server.fastmcp import FastMCP
 from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectConnectionError, GarminConnectTooManyRequestsError
 
 # Import all modules
+from garmin_mcp import api_path_guard
 from garmin_mcp import token_utils
 from garmin_mcp import activity_management
 from garmin_mcp import health_wellness
@@ -386,6 +387,10 @@ class _PendingGarminClient:
                         file=sys.stderr,
                     )
                 else:
+                    # Every Garmin request, from the library or a tool, goes
+                    # through one funnel; refuse paths that climb out of their
+                    # endpoint before any tool can reach it.
+                    api_path_guard.install(client)
                     self._client = client
                     print(
                         "Garmin Connect client initialized successfully.",
@@ -450,9 +455,10 @@ def _parse_transport_config() -> tuple[str, str, int]:
             f"Invalid GARMIN_MCP_TRANSPORT {transport!r}; "
             f"expected one of {', '.join(_VALID_TRANSPORTS)}"
         )
-    # Bind to loopback by default: the HTTP transport performs no authentication,
-    # so a 0.0.0.0 default would expose full read/write access to the user's
-    # Garmin account to the whole network. Opt in explicitly with GARMIN_MCP_HOST.
+    # Bind to loopback by default: without GARMIN_MCP_HTTP_TOKEN the HTTP
+    # transport performs no authentication, so a 0.0.0.0 default would expose
+    # full read/write access to the user's Garmin account to the whole network.
+    # Opt in explicitly with GARMIN_MCP_HOST (main() then requires the token).
     http_host = os.getenv("GARMIN_MCP_HOST", "127.0.0.1")
     http_port = int(os.getenv("GARMIN_MCP_PORT", "8000"))
     return transport, http_host, http_port
@@ -787,6 +793,18 @@ def main():
         print(str(exc), file=sys.stderr)
         sys.exit(1)
 
+    # Refuse an unauthenticated network bind before touching the credentials.
+    if transport != "stdio":
+        from garmin_mcp import http_auth
+
+        if (
+            not http_auth.resolve_http_token()
+            and not http_auth.is_loopback(http_host)
+            and not http_auth.allow_unauthenticated()
+        ):
+            print(http_auth.exposure_refusal(http_host, http_port), file=sys.stderr)
+            sys.exit(1)
+
     # Start Garmin login in the background so it never blocks the MCP
     # handshake (issue #255). Tool calls block on it individually instead,
     # through _GarminProxy -> _PendingGarminClient, once they're actually
@@ -892,8 +910,8 @@ def main():
             status_code, body = _readiness(pending_client)
             return JSONResponse(body, status_code=status_code)
 
-        # Optional shared secret (#339). Without it the endpoint is open, which
-        # is fine on loopback and dangerous anywhere else.
+        # Shared secret (#339). Optional on loopback; beyond loopback the server
+        # refuses to start without it unless an auth proxy is declared.
         from garmin_mcp import http_auth
 
         http_token = http_auth.resolve_http_token()

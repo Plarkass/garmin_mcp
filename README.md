@@ -598,6 +598,7 @@ By default the server communicates over **stdio**, which is what Claude Desktop,
 - `GARMIN_MCP_TRANSPORT`: `stdio` (default), `streamable-http`, or `sse`
 - `GARMIN_MCP_HOST`: bind address for HTTP transports (default `127.0.0.1`; set to `0.0.0.0` only together with `GARMIN_MCP_HTTP_TOKEN` or behind an authenticating reverse proxy)
 - `GARMIN_MCP_PORT`: bind port for HTTP transports (default `8000`)
+- `GARMIN_MCP_ALLOW_UNAUTHENTICATED`: set to `true` to serve on a non-loopback `GARMIN_MCP_HOST` without `GARMIN_MCP_HTTP_TOKEN`, when an authenticating reverse proxy already guards the port. Without it, that combination refuses to start.
 - `GARMIN_MCP_HTTP_TOKEN`: shared secret for the HTTP transports. When set, every request to `/mcp`, `/sse` and `/messages/` must carry `Authorization: Bearer <token>`; anything else gets `401`. `/healthz` and `/readyz` stay open for probes. See [Protecting the HTTP endpoint](#protecting-the-http-endpoint).
 - `GARMIN_MCP_STATELESS_HTTP`: set to `true` to run `streamable-http` without sessions (default `false`). The MCP SDK drops a stateful session after 30 minutes idle, so the first call after an idle gap gets `404 Session not found`; some clients (including claude.ai custom connectors) report that as a failed tool call rather than re-initializing and retrying. Stateless mode has no sessions to expire. No tool in this server depends on session state, so nothing is lost. Recommended for long-lived remote deployments.
 - `GARMIN_MCP_CALL_TIMEOUT`: per-request timeout in seconds for calls to Garmin (default `90`). Garmin's API occasionally stalls a single request indefinitely; without this bound the call hangs until the MCP client's own timeout fires and reports the whole server as unresponsive. On timeout the tool returns a clear, retry-able error instead. Set to `0` to disable the bound.
@@ -636,11 +637,13 @@ same `Authorization: Bearer …` header there. The comparison is constant-time.
 `/healthz` and `/readyz` never require the token, since they only report that
 the process is up and whether the Garmin login finished.
 
-Without the token the server still starts, but if `GARMIN_MCP_HOST` is not a
-loopback address it prints a warning on stderr that the account is exposed. A
-reverse proxy with its own authentication (nginx, Traefik, Authelia, etc.)
-remains a fine alternative; the token is the small, built-in option for the
-common self-hosted case.
+Without the token the server only starts on a loopback `GARMIN_MCP_HOST`. On
+any other bind address it refuses to start, before logging in to Garmin, and
+says why. A reverse proxy with its own authentication (nginx, Traefik,
+Authelia, etc.) remains a fine alternative; declare it with
+`GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` and the server starts without the token,
+printing a warning on stderr that the port itself is unauthenticated. The token
+is the small, built-in option for the common self-hosted case.
 
 ### Garmin Connect China (garmin.cn)
 

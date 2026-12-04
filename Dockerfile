@@ -6,7 +6,9 @@ WORKDIR /app
 
 # Install uv for faster dependency management
 # https://github.com/astral-sh/uv
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Pinned: a floating :latest tag lets whatever is published next run with
+# root rights in this build. Bump deliberately.
+COPY --from=ghcr.io/astral-sh/uv:0.11.32 /uv /usr/local/bin/uv
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1 \

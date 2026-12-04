@@ -25,7 +25,9 @@ services:
     #   - garmin_email
     #   - garmin_password
 
-    # Expose the HTTP transport (only with GARMIN_MCP_HTTP_TOKEN set above)
+    # Expose the HTTP transport (only with GARMIN_MCP_HTTP_TOKEN set above: a
+    # non-loopback GARMIN_MCP_HOST without it refuses to start, unless
+    # GARMIN_MCP_ALLOW_UNAUTHENTICATED=true declares an authenticating proxy)
     # ports:
     #   - "8000:8000"
 

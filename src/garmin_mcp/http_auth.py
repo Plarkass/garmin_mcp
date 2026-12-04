@@ -3,7 +3,9 @@
 GARMIN_MCP_TRANSPORT=streamable-http|sse serves full read/write access to the
 Garmin account. With GARMIN_MCP_HTTP_TOKEN set, every request must carry
 ``Authorization: Bearer <token>``; the liveness and readiness probes stay open
-because they reveal nothing beyond "up" and "logged in".
+because they reveal nothing beyond "up" and "logged in". A bind beyond loopback
+without a token refuses to start unless GARMIN_MCP_ALLOW_UNAUTHENTICATED is set
+(for ports already behind an authenticating proxy).
 
 FastMCP builds its Starlette app inside streamable_http_app() / sse_app() and
 offers no middleware hook short of the full OAuth resource-server setup (its
@@ -25,6 +27,20 @@ def resolve_http_token() -> str | None:
     """Read GARMIN_MCP_HTTP_TOKEN; None when unset or blank."""
     token = os.getenv("GARMIN_MCP_HTTP_TOKEN", "").strip()
     return token or None
+
+
+_ALLOW_UNAUTHENTICATED_ENV = "GARMIN_MCP_ALLOW_UNAUTHENTICATED"
+_TRUE_VALUES = ("1", "true", "yes", "on")
+
+
+def allow_unauthenticated() -> bool:
+    """True when GARMIN_MCP_ALLOW_UNAUTHENTICATED opts out of the token check.
+
+    For deployments where an authenticating reverse proxy already guards the
+    port. Without it, a non-loopback bind with no token refuses to start.
+    """
+    value = os.getenv(_ALLOW_UNAUTHENTICATED_ENV, "").strip().lower()
+    return value in _TRUE_VALUES
 
 
 def is_loopback(host: str) -> bool:
@@ -56,6 +72,12 @@ class BearerTokenGate:
         return False
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket" and not self.authorized(scope):
+            # No route serves websockets today; refuse them anyway so a future
+            # transport cannot open one past the gate. Closing before accept
+            # rejects the handshake (HTTP 403).
+            await send({"type": "websocket.close", "code": 1008})
+            return
         if (
             scope["type"] == "http"
             and scope.get("path") not in UNAUTHENTICATED_PATHS
@@ -86,10 +108,24 @@ def install_http_bearer_auth(fastmcp, token: str) -> None:
 
 
 def exposure_warning(host: str, port: int) -> str:
-    """Startup warning for an HTTP bind beyond loopback with no token."""
+    """Startup warning for an opted-in HTTP bind beyond loopback with no token."""
     return (
         f"WARNING: GARMIN_MCP_HOST={host} accepts connections from other machines "
         f"and GARMIN_MCP_HTTP_TOKEN is not set: anyone who can reach port {port} "
-        "has full read/write access to the Garmin account. Set "
-        "GARMIN_MCP_HTTP_TOKEN, or front the server with an authenticating proxy."
+        "has full read/write access to the Garmin account. Serving anyway because "
+        f"{_ALLOW_UNAUTHENTICATED_ENV} is set; make sure an authenticating proxy "
+        "guards this port."
+    )
+
+
+def exposure_refusal(host: str, port: int) -> str:
+    """Startup error for an HTTP bind beyond loopback with no token."""
+    return (
+        f"Refusing to serve: GARMIN_MCP_HOST={host} accepts connections from other "
+        f"machines and GARMIN_MCP_HTTP_TOKEN is not set, so anyone who can reach "
+        f"port {port} would get full read/write access to the Garmin account. Set "
+        "GARMIN_MCP_HTTP_TOKEN (e.g. `openssl rand -hex 32`) and send it as "
+        "'Authorization: Bearer <token>', bind GARMIN_MCP_HOST to 127.0.0.1, or, "
+        "if an authenticating reverse proxy already guards the port, set "
+        f"{_ALLOW_UNAUTHENTICATED_ENV}=true."
     )

@@ -15,7 +15,8 @@ TOKEN = "s3cret-token"
 @pytest.fixture
 def http_env(monkeypatch):
     for name in ("GARMIN_MCP_HOST", "GARMIN_MCP_PORT", "GARMIN_MCP_HTTP_TOKEN",
-                 "GARMIN_MCP_STATELESS_HTTP", "GARMIN_ENABLED_TOOLS", "GARMIN_DISABLED_TOOLS"):
+                 "GARMIN_MCP_STATELESS_HTTP", "GARMIN_ENABLED_TOOLS", "GARMIN_DISABLED_TOOLS",
+                 "GARMIN_MCP_ALLOW_UNAUTHENTICATED"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(garmin_mcp, "init_api", lambda _email, _password: Mock())
     return monkeypatch
@@ -94,13 +95,74 @@ def test_bearer_scheme_is_case_insensitive_and_token_is_not(http_env):
     assert upper_token.status_code == 401
 
 
-def test_warns_when_bound_beyond_loopback_without_token(http_env, capsys):
+@pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+def test_refuses_to_serve_beyond_loopback_without_token(http_env, capsys, transport):
+    login = Mock()
+    http_env.setattr(garmin_mcp, "init_api", login)
     http_env.setenv("GARMIN_MCP_HOST", "0.0.0.0")
-    _run_main_and_build(http_env, "streamable-http")
+
+    with pytest.raises(SystemExit) as exc:
+        _run_main_and_build(http_env, transport)
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Refusing to serve: GARMIN_MCP_HOST=0.0.0.0" in err
+    assert "GARMIN_MCP_HTTP_TOKEN" in err
+    assert "GARMIN_MCP_ALLOW_UNAUTHENTICATED" in err
+    # Refused before the credentials were ever used.
+    login.assert_not_called()
+
+
+def test_warns_when_unauthenticated_exposure_is_opted_in(http_env, capsys):
+    http_env.setenv("GARMIN_MCP_HOST", "0.0.0.0")
+    http_env.setenv("GARMIN_MCP_ALLOW_UNAUTHENTICATED", "true")
+    app = _run_main_and_build(http_env, "streamable-http")
 
     err = capsys.readouterr().err
     assert "WARNING: GARMIN_MCP_HOST=0.0.0.0" in err
-    assert "GARMIN_MCP_HTTP_TOKEN" in err
+    assert "GARMIN_MCP_ALLOW_UNAUTHENTICATED is set" in err
+    with TestClient(app) as client:
+        assert client.post("/mcp", json={}).status_code != 401
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "no", "maybe"])
+def test_only_explicit_true_values_opt_out(monkeypatch, value):
+    monkeypatch.setenv("GARMIN_MCP_ALLOW_UNAUTHENTICATED", value)
+    assert http_auth.allow_unauthenticated() is False
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", " on "])
+def test_explicit_true_values_opt_out(monkeypatch, value):
+    monkeypatch.setenv("GARMIN_MCP_ALLOW_UNAUTHENTICATED", value)
+    assert http_auth.allow_unauthenticated() is True
+
+
+def test_websocket_handshakes_need_the_token_too():
+    inner = Mock()
+    gate = http_auth.BearerTokenGate(inner, TOKEN)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    import asyncio
+
+    asyncio.run(gate({"type": "websocket", "path": "/mcp", "headers": []}, receive, send))
+    assert sent == [{"type": "websocket.close", "code": 1008}]
+    inner.assert_not_called()
+
+    async def inner_app(scope, receive, send):
+        sent.append("inner")
+
+    gate = http_auth.BearerTokenGate(inner_app, TOKEN)
+    sent.clear()
+    scope = {"type": "websocket", "path": "/mcp",
+             "headers": [(b"authorization", f"Bearer {TOKEN}".encode())]}
+    asyncio.run(gate(scope, receive, send))
+    assert sent == ["inner"]
 
 
 def test_no_warning_on_loopback_or_with_token(http_env, capsys):
