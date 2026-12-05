@@ -1,7 +1,8 @@
 # Bender (Dockhand git stack "garmin-mcp-claire"): mirrors the compose that ran in production
 # before the stack tracked this fork. Values come from the stack's .env, which
 # Dockhand keeps outside git: GARMIN_EMAIL, GARMIN_PASSWORD,
-# GARMIN_MCP_TRANSPORT, GARMIN_MCP_HOST, GARMIN_MCP_PORT.
+# GARMIN_MCP_TRANSPORT, GARMIN_MCP_HOST, GARMIN_MCP_PORT, and optionally
+# GARMIN_MCP_HTTP_TOKEN / GARMIN_MCP_ALLOW_UNAUTHENTICATED.
 # Keep container_name and the volume key unchanged: the volume holds the
 # Garmin OAuth tokens (renaming it means a new MFA login).
 services:
@@ -21,10 +22,11 @@ services:
       - GARMIN_MCP_TRANSPORT=${GARMIN_MCP_TRANSPORT}
       - GARMIN_MCP_HOST=${GARMIN_MCP_HOST}
       - GARMIN_MCP_PORT=${GARMIN_MCP_PORT}
-      # The port is published without GARMIN_MCP_HTTP_TOKEN, as it was before;
-      # the server now refuses that unless told so explicitly. Switch to a token
-      # (and give it to MetaMCP / the connectors) to close the port for real.
-      - GARMIN_MCP_ALLOW_UNAUTHENTICATED=true
+      # Without GARMIN_MCP_HTTP_TOKEN the server refuses a 0.0.0.0 bind unless
+      # GARMIN_MCP_ALLOW_UNAUTHENTICATED=true is set in the stack's .env (or as
+      # a Dockhand stack variable). Unset means false: fail closed. Switch to a
+      # token (and give it to MetaMCP / the connectors) to close the port.
+      - GARMIN_MCP_ALLOW_UNAUTHENTICATED=${GARMIN_MCP_ALLOW_UNAUTHENTICATED:-false}
       - GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN:-}
 
     volumes:

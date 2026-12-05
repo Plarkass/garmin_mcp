@@ -716,15 +716,18 @@ stack's `.env`, which Dockhand keeps outside git. `container_name` and the token
 volume key must stay unchanged: the volume holds the Garmin OAuth tokens, and a
 new volume means a new login with MFA.
 
-Both files currently set `GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` so the
-existing clients keep working, and already forward
-`GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN:-}`. To switch an instance to the
-token:
+Both files forward `GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN:-}` and
+`GARMIN_MCP_ALLOW_UNAUTHENTICATED=${GARMIN_MCP_ALLOW_UNAUTHENTICATED:-false}`
+from the stack's environment, so both are set per stack (in its `.env` or as
+Dockhand stack variables) without touching git. Unset, the opt-out is `false`
+and an instance without a token refuses to start. The stacks currently set
+`GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` in their `.env` so the existing clients
+keep working. To switch an instance to the token:
 
 1. Generate a distinct token per instance: `openssl rand -hex 32`.
 2. Store it as a **secret** variable `GARMIN_MCP_HTTP_TOKEN` on that stack.
-3. Remove the `GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` line from its compose
-   file, commit, and redeploy the stack.
+3. Set `GARMIN_MCP_ALLOW_UNAUTHENTICATED=false` (or remove it) on that stack,
+   and redeploy it.
 4. Add `Authorization: Bearer <token>` to every client of that instance (the
    aggregator's server definition, any direct connector). Clients fail with
    `401` between the redeploy and this step.
