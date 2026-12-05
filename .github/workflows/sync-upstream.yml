@@ -1,0 +1,188 @@
+name: Sync fork with upstream
+
+# Merges Taxuspt/garmin_mcp into this fork's main, but only pushes the merge
+# once it passed the test suite, a Docker build and an HTTP smoke test of the
+# built image. Anything that fails (conflict, test, build, smoke) leaves main
+# untouched and opens (or updates) a "Upstream sync failed" issue.
+#
+# Pushing a merge that changes files under .github/workflows/ needs a token
+# with the "workflows" permission, which GITHUB_TOKEN never has: add a
+# fine-grained PAT as the SYNC_TOKEN secret (Contents: read/write and
+# Workflows: read/write on this repository). Without it, such merges stop with
+# an explicit error instead of a half-done push.
+
+on:
+  schedule:
+    - cron: "17 4 * * *"  # daily, 04:17 UTC
+  workflow_dispatch:
+    inputs:
+      force_test:
+        description: "Run tests and smoke test even when already up to date"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Taxuspt/garmin_mcp
+  UPSTREAM_BRANCH: main
+  TARGET_BRANCH: main
+  FAILURE_ISSUE_TITLE: Upstream sync failed
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream
+        id: fetch
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          upstream_sha=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Fork already contains ${UPSTREAM_REPO}@${upstream_sha::7}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Upstream commits to merge"
+              echo '```'
+              git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Merge upstream
+        id: merge
+        if: steps.fetch.outputs.up_to_date == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-edit --no-ff \
+               -m "Merge ${UPSTREAM_REPO}@${{ steps.fetch.outputs.upstream_sha }} into ${TARGET_BRANCH}" \
+               "upstream/${UPSTREAM_BRANCH}"; then
+            {
+              echo "### Merge conflict"
+              echo "Resolve locally: \`git fetch upstream && git merge upstream/${UPSTREAM_BRANCH}\`"
+              echo '```'
+              git diff --name-only --diff-filter=U
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            git merge --abort
+            exit 1
+          fi
+          workflow_changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows)
+          if [ -n "$workflow_changes" ] && [ "$HAS_SYNC_TOKEN" != "true" ]; then
+            {
+              echo "### Missing SYNC_TOKEN"
+              echo "Upstream changed workflow files; GITHUB_TOKEN cannot push them."
+              echo "Add a PAT with Workflows: write as the SYNC_TOKEN secret."
+              echo '```'
+              echo "$workflow_changes"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Install uv
+        if: steps.fetch.outputs.up_to_date == 'false' || inputs.force_test
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Run unit and integration tests
+        if: steps.fetch.outputs.up_to_date == 'false' || inputs.force_test
+        run: |
+          uv python install 3.12
+          uv sync --python 3.12
+          uv run pytest tests/unit tests/integration -m "not e2e" -q --tb=short
+        timeout-minutes: 10
+
+      - name: Build Docker image
+        if: steps.fetch.outputs.up_to_date == 'false' || inputs.force_test
+        run: docker build -t garmin-mcp:sync-test .
+
+      - name: Smoke-test the image over HTTP
+        if: steps.fetch.outputs.up_to_date == 'false' || inputs.force_test
+        run: |
+          token=$(openssl rand -hex 32)
+          docker run -d --name garmin-mcp-smoke -p 127.0.0.1:18000:8000 \
+            -e GARMIN_MCP_TRANSPORT=streamable-http \
+            -e GARMIN_MCP_HOST=0.0.0.0 \
+            -e GARMIN_MCP_PORT=8000 \
+            -e GARMIN_MCP_HTTP_TOKEN="$token" \
+            garmin-mcp:sync-test
+          status=0
+          python3 scripts/smoke_http.py --url http://127.0.0.1:18000 --token "$token" --min-tools 100 || status=$?
+          echo "--- container logs"; docker logs garmin-mcp-smoke 2>&1 | tail -40
+          docker rm -f garmin-mcp-smoke >/dev/null
+          exit $status
+
+      - name: Check the image refuses an unauthenticated network bind
+        if: steps.fetch.outputs.up_to_date == 'false' || inputs.force_test
+        run: |
+          set +e
+          output=$(timeout 60 docker run --rm \
+            -e GARMIN_MCP_TRANSPORT=streamable-http \
+            -e GARMIN_MCP_HOST=0.0.0.0 \
+            garmin-mcp:sync-test 2>&1)
+          code=$?
+          set -e
+          echo "$output" | tail -5
+          if [ "$code" -ne 1 ] || ! grep -q "Refusing to serve" <<<"$output"; then
+            echo "Expected exit 1 with 'Refusing to serve', got exit $code"
+            exit 1
+          fi
+
+      - name: Push merge to fork
+        if: steps.fetch.outputs.up_to_date == 'false'
+        run: |
+          git push origin "HEAD:${TARGET_BRANCH}"
+          echo "Merged ${UPSTREAM_REPO}@${{ steps.fetch.outputs.upstream_sha }} and pushed $(git rev-parse --short HEAD) to ${TARGET_BRANCH}." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Close previous failure issue
+        if: success() && steps.fetch.outputs.up_to_date == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for number in $(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                            --search "\"${FAILURE_ISSUE_TITLE}\" in:title" --json number --jq '.[].number' 2>/dev/null || true); do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" \
+              --comment "Sync succeeded in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+          done
+
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="Syncing with ${UPSTREAM_REPO}@${{ steps.fetch.outputs.upstream_sha }} failed; ${TARGET_BRANCH} was not changed. Details: ${run_url}"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                       --search "\"${FAILURE_ISSUE_TITLE}\" in:title" --json number --jq '.[0].number' 2>/dev/null || true)
+          # Forks often have issues disabled: keep the run's own failure as the signal.
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body" \
+              || echo "::warning::Could not comment on issue #$existing"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$FAILURE_ISSUE_TITLE" --body "$body" \
+              || echo "::warning::Could not open an issue (issues disabled on this fork?)"
+          fi
