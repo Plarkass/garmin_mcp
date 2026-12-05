@@ -731,6 +731,45 @@ token:
 5. Check: `curl -i http://<host>:<port>/mcp` returns `401`, and the same call
    with the header does not.
 
+##### Keeping the fork in sync (`.github/workflows/sync-upstream.yml`)
+
+A workflow merges `Taxuspt/garmin_mcp` into this fork's `main` every day at
+04:17 UTC (or on demand from the Actions tab, with an option to re-run the
+checks when already up to date). `main` is only pushed when everything passes:
+
+1. merge upstream (a conflict stops here, listing the conflicting files);
+2. `pytest tests/unit tests/integration` on Python 3.12;
+3. `docker build` of the image the stacks deploy;
+4. HTTP smoke test of that image without Garmin credentials
+   (`scripts/smoke_http.py`): `/healthz` is up, `/mcp` answers `401` without
+   or with a wrong token, MCP `initialize` and `tools/list` work with the token
+   and expose at least 100 tools;
+5. the image refuses to start on `0.0.0.0` without a token.
+
+On failure `main` is left as it was and an issue titled "Upstream sync failed"
+is opened (or commented on); it is closed by the next successful sync. If
+issues are disabled on the fork, the failed run is the only signal.
+
+Setup:
+
+- Enable Actions on the fork (Actions tab → "I understand my workflows, go
+  ahead and enable them"). GitHub also pauses scheduled workflows after 60 days
+  without repository activity; re-enable it there if that happens.
+- Optional but recommended: a fine-grained personal access token limited to
+  this repository with **Contents: read and write** and **Workflows: read and
+  write**, saved as the `SYNC_TOKEN` secret. The default `GITHUB_TOKEN` cannot
+  push commits that change `.github/workflows/`, so without it an upstream
+  workflow change stops the sync with an explicit "Missing SYNC_TOKEN" error.
+
+The sync only updates git: the Dockhand stacks still deploy when you trigger
+them.
+
+Run the smoke test by hand against any HTTP instance:
+
+```bash
+python scripts/smoke_http.py --url http://127.0.0.1:8000 --token "$GARMIN_MCP_HTTP_TOKEN"
+```
+
 ### Garmin Connect China (garmin.cn)
 
 If you use Garmin Connect China (garmin.cn) instead of the international version, set the `GARMIN_IS_CN` environment variable to `true`:
