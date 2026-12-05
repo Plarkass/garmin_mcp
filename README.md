@@ -645,6 +645,92 @@ Authelia, etc.) remains a fine alternative; declare it with
 printing a warning on stderr that the port itself is unauthenticated. The token
 is the small, built-in option for the common self-hosted case.
 
+##### How the token check works
+
+The token is a static shared secret: no OAuth flow, no expiry, no per-user
+identity. At startup the server reads `GARMIN_MCP_HTTP_TOKEN` (a blank or
+whitespace-only value counts as unset) and, when it is set, wraps the whole
+HTTP app in a gate that runs before MCP sees anything:
+
+- every request must carry `Authorization: Bearer <token>`. The `Bearer`
+  scheme is case-insensitive and the token is compared in constant time
+  (`hmac.compare_digest`), so it cannot be guessed byte by byte from response
+  timings;
+- a missing or wrong header gets `401` with `WWW-Authenticate: Bearer` and never
+  reaches the MCP handlers. This covers `/mcp` (streamable-http) and `/sse` +
+  `/messages/` (sse);
+- `/healthz` and `/readyz` stay open for probes;
+- websocket handshakes without the token are refused (close code `1008`), even
+  though no route serves websockets today.
+
+What starts, depending on the configuration:
+
+| `GARMIN_MCP_HTTP_TOKEN` | `GARMIN_MCP_HOST` | Result |
+|---|---|---|
+| set | any | served, token required |
+| unset | loopback (`127.0.0.1`, `localhost`, `::1`) | served without auth, reachable from this machine only |
+| unset | anything else (e.g. `0.0.0.0`) | refuses to start, before using the Garmin credentials |
+| unset | anything else, with `GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` | served without auth, warning on stderr |
+
+`GARMIN_MCP_ALLOW_UNAUTHENTICATED` only accepts `1`, `true`, `yes` or `on`
+(any case); anything else leaves the refusal in place.
+
+Things to keep in mind:
+
+- **One token for every client.** Revoking one client means rotating the token
+  and updating all the others.
+- **Rotation:** generate a new value, update it wherever the server's
+  environment is stored, restart the server, then update the clients. Requests
+  carrying the old token get `401` from the restart on.
+- **Plain HTTP shows the token** to anyone able to sniff the network path.
+  Terminate TLS in front of the server (reverse proxy) whenever the traffic
+  leaves the machine.
+- **One server per Garmin account, one token per server.** Sharing a token
+  between two instances lets either client into both accounts.
+
+##### Example: Docker Compose with the token
+
+Keep the token out of git: put it in the `.env` next to the compose file (or in
+your orchestrator's secret store) and pass it through:
+
+```yaml
+    environment:
+      - GARMIN_MCP_TRANSPORT=streamable-http
+      - GARMIN_MCP_HOST=0.0.0.0
+      - GARMIN_MCP_PORT=8000
+      - GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN}
+    ports:
+      - "8000:8000"
+```
+
+```bash
+# .env (not committed)
+GARMIN_MCP_HTTP_TOKEN=<output of: openssl rand -hex 32>
+```
+
+##### Fork deployment files (`compose.bender.yml`, `compose.bender-claire.yml`)
+
+This fork ships the compose files of two self-hosted instances (one Garmin
+account each, deployed as Dockhand git stacks). Their values come from each
+stack's `.env`, which Dockhand keeps outside git. `container_name` and the token
+volume key must stay unchanged: the volume holds the Garmin OAuth tokens, and a
+new volume means a new login with MFA.
+
+Both files currently set `GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` so the
+existing clients keep working, and already forward
+`GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN:-}`. To switch an instance to the
+token:
+
+1. Generate a distinct token per instance: `openssl rand -hex 32`.
+2. Store it as a **secret** variable `GARMIN_MCP_HTTP_TOKEN` on that stack.
+3. Remove the `GARMIN_MCP_ALLOW_UNAUTHENTICATED=true` line from its compose
+   file, commit, and redeploy the stack.
+4. Add `Authorization: Bearer <token>` to every client of that instance (the
+   aggregator's server definition, any direct connector). Clients fail with
+   `401` between the redeploy and this step.
+5. Check: `curl -i http://<host>:<port>/mcp` returns `401`, and the same call
+   with the header does not.
+
 ### Garmin Connect China (garmin.cn)
 
 If you use Garmin Connect China (garmin.cn) instead of the international version, set the `GARMIN_IS_CN` environment variable to `true`:
